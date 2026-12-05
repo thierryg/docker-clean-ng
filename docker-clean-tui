@@ -1,0 +1,893 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016,SC2329
+# =============================================================================
+# docker-clean-tui — full-screen Docker housekeeping console (bash edition)
+#
+# Pure bash + ANSI/terminfo sequences: no dialog/whiptail dependency.
+# Browse containers, images, volumes, networks and build cache in tabs, inspect
+# any resource, pick exactly what goes, review the plan, then watch it run.
+#
+# Shares its engine with docker-clean-ng (must sit in the same directory):
+# same protection rules, same timeouts/retries/lock, same log file format.
+# =============================================================================
+
+SELF_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd) || exit 2
+if [[ ! -r $SELF_DIR/docker-clean-ng ]]; then
+	echo "docker-clean-tui: engine not found: $SELF_DIR/docker-clean-ng" >&2
+	exit 2
+fi
+# shellcheck source=docker-clean-ng
+source "$SELF_DIR/docker-clean-ng"
+
+# ------------------------------------------------------------------ state ---
+TAB=0 ROWS=24 COLS=80 DIRTY=1 TUI_ACTIVE=0 STTY_SAVE=""
+declare -a CUR=(0 0 0 0 0) TOP=(0 0 0 0 0) VIEW=() TAB_SEL=(0 0 0 0 0) TAB_ELIG=(0 0 0 0 0)
+declare -a TUI_LOG=()
+FILTER="" SHOW_KEPT=1 SORT_KEY=default SORT_REV=0 T_RM_ANON=1
+STATUS="" STATUS_LVL="" LAST_ERROR="" BUF="" KEY=""
+SEL_COUNT=0 SEL_BYTES=0
+readonly -a SORT_KEYS=(default name size age)
+
+S_RST=$'\e[0m' S_REV=$'\e[7m' S_BLD=$'\e[1m' S_DIM=$'\e[2m' S_UL=$'\e[4m'
+S_RED=$'\e[31m' S_GRN=$'\e[32m' S_YEL=$'\e[33m' S_CYN=$'\e[36m'
+G_SEP="│" G_ELL="…" G_HL="─" G_BAR="█" G_BAR0="░" G_UP="↑" G_DN="↓"
+
+usage() {
+	cat <<EOF
+docker-clean-tui $DC_VERSION — interactive Docker housekeeping console
+
+Usage: docker-clean-tui [OPTIONS]
+
+  -H, --host HOST        docker daemon to talk to (sets DOCKER_HOST)
+      --context NAME     docker context to use
+      --until DURATION   only offer resources older than DURATION (36h, 7d, 2w)
+      --label KEY[=VAL]  only offer resources carrying this label (repeatable)
+      --exclude REGEX    protect resources whose name matches (repeatable)
+  -n, --dry-run          start in simulation mode (toggle later in Options)
+      --timeout SEC      time limit per docker call (default $OPT_TIMEOUT)
+      --stop-timeout SEC grace period before a container is killed (default $OPT_STOP_TIMEOUT)
+      --retries N        retries on transient daemon errors (default $OPT_RETRIES)
+      --log-file FILE    append a timestamped log to FILE
+      --no-lock          allow concurrent runs against the same daemon
+      --no-color         monochrome display (NO_COLOR is honoured too)
+  -v, --version          print version
+  -h, --help             this help
+
+Press ? inside the console for the key bindings.
+EOF
+}
+
+# --------------------------------------------------------------- terminal ---
+tui_log() { # LOG_SINK for the engine
+	TUI_LOG+=("$1 $2")
+	case $1 in
+		ERROR) LAST_ERROR=$2 STATUS=$2 STATUS_LVL=ERROR ;;
+		WARN) STATUS=$2 STATUS_LVL=WARN ;;
+	esac
+}
+
+get_size() {
+	local r c
+	if read -r r c < <(stty size 2>/dev/null) && is_uint "${r:-x}" && is_uint "${c:-x}" && ((r > 0 && c > 0)); then
+		if ((r != ROWS || c != COLS)); then
+			ROWS=$r COLS=$c DIRTY=1
+		fi
+	fi
+}
+
+tui_begin() {
+	[[ -t 0 && -t 1 ]] || die $E_USAGE "docker-clean-tui needs an interactive terminal (use docker-clean-ng for scripts)"
+	if [[ -n ${NO_COLOR:-} || $OPT_NO_COLOR -eq 1 ]]; then
+		S_RED="" S_GRN="" S_YEL="" S_CYN=""
+	fi
+	if [[ ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} != *[Uu][Tt][Ff]* ]]; then
+		G_SEP="|" G_ELL="~" G_HL="-" G_BAR="#" G_BAR0="." G_UP="^" G_DN="v"
+	fi
+	STTY_SAVE=$(stty -g)
+	stty -echo
+	printf '\e[?1049h\e[?25l\e[2J'
+	TUI_ACTIVE=1
+	get_size
+}
+
+tui_end() {
+	((TUI_ACTIVE)) || return 0
+	TUI_ACTIVE=0
+	printf '\e[0m\e[?25h\e[?1049l'
+	[[ -n $STTY_SAVE ]] && stty "$STTY_SAVE" 2>/dev/null
+	return 0
+}
+
+on_exit() {
+	local rc=$?
+	tui_end
+	cleanup
+	((rc != 0)) && [[ -n $LAST_ERROR ]] && echo "docker-clean-tui: $LAST_ERROR" >&2
+	return 0
+}
+
+# read_key [TIMEOUT] -> KEY (single char, or UP DOWN LEFT RIGHT PGUP PGDN HOME END
+#                           TAB BTAB ENTER SPACE BACKSPACE ESC TIMEOUT EOF)
+read_key() {
+	local k="" s="" rc
+	IFS= read -rsn1 -t "${1:-1}" k
+	rc=$?
+	if ((rc > 128)); then
+		KEY=TIMEOUT
+		return 0
+	elif ((rc != 0)); then
+		KEY=EOF
+		return 0
+	fi
+	case $k in
+		'') KEY=ENTER ;;
+		$'\r') KEY=ENTER ;;
+		$'\t') KEY=TAB ;;
+		' ') KEY=SPACE ;;
+		$'\x7f' | $'\b') KEY=BACKSPACE ;;
+		$'\e')
+			while IFS= read -rsn1 -t 0.03 k; do
+				s+=$k
+				if ((${#s} == 1)); then
+					[[ $k == '[' || $k == O ]] || break
+				elif [[ $k == [A-Za-z~] ]]; then
+					break
+				fi
+			done
+			case $s in
+				'') KEY=ESC ;;
+				'[A' | OA) KEY=UP ;;
+				'[B' | OB) KEY=DOWN ;;
+				'[C' | OC) KEY=RIGHT ;;
+				'[D' | OD) KEY=LEFT ;;
+				'[5~') KEY=PGUP ;;
+				'[6~') KEY=PGDN ;;
+				'[H' | '[1~' | OH | '[7~') KEY=HOME ;;
+				'[F' | '[4~' | OF | '[8~') KEY=END ;;
+				'[Z') KEY=BTAB ;;
+				*) KEY=UNKNOWN ;;
+			esac
+			;;
+		*) KEY=$k ;;
+	esac
+}
+
+# fit TEXT WIDTH -> REPLY padded/truncated to exactly WIDTH characters
+fit() {
+	local s=$1 w=$2
+	if ((w <= 0)); then
+		REPLY=""
+		return 0
+	fi
+	s=${s//[$'\t\r\n']/ }
+	if ((${#s} > w)); then
+		if ((w > 1)); then s="${s:0:w-1}$G_ELL"; else s=${s:0:w}; fi
+	fi
+	printf -v REPLY '%s%*s' "$s" $((w - ${#s})) ''
+}
+
+rfit() { # right-aligned
+	local s=$1 w=$2
+	((${#s} > w)) && s=${s:0:w}
+	printf -v REPLY '%*s%s' $((w - ${#s})) '' "$s"
+}
+
+put() { BUF+=$'\e['"$1"$';1H'"$2"$'\e[0m\e[K'; }
+flush() {
+	printf '%s' "$BUF"
+	BUF=""
+}
+
+hline() {
+	local s
+	printf -v s '%*s' "$1" ''
+	REPLY=${s// /$G_HL}
+}
+
+message() { # transient full-screen notice
+	BUF=$'\e[2J'
+	put $((ROWS / 2)) "  $S_BLD$1"
+	flush
+}
+
+# ------------------------------------------------------------------ model ---
+recount() {
+	local i t
+	local -A idx=([container]=0 [image]=1 [volume]=2 [network]=3 [cache]=4)
+	TAB_SEL=(0 0 0 0 0) TAB_ELIG=(0 0 0 0 0) SEL_COUNT=0 SEL_BYTES=0
+	for i in "${!I_KIND[@]}"; do
+		[[ -z ${I_KEEP[i]} ]] || continue
+		t=${idx[${I_KIND[i]}]}
+		TAB_ELIG[t]=$((TAB_ELIG[t] + 1))
+		if [[ ${I_SEL[i]} == 1 ]]; then
+			TAB_SEL[t]=$((TAB_SEL[t] + 1))
+			SEL_COUNT=$((SEL_COUNT + 1)) SEL_BYTES=$((SEL_BYTES + I_SIZE[i]))
+		fi
+	done
+}
+
+build_view() {
+	local i kind=${KINDS[TAB]} hay key flags
+	VIEW=()
+	for i in "${!I_KIND[@]}"; do
+		[[ ${I_KIND[i]} == "$kind" ]] || continue
+		if ((!SHOW_KEPT)) && [[ -n ${I_KEEP[i]} ]]; then continue; fi
+		if [[ -n $FILTER ]]; then
+			hay="${I_ID[i]} ${I_NAME[i]} ${I_INFO[i]} ${I_KEEP[i]}"
+			[[ ${hay,,} == *"${FILTER,,}"* ]] || continue
+		fi
+		VIEW+=("$i")
+	done
+	if [[ $SORT_KEY != default ]] && ((${#VIEW[@]} > 1)); then
+		case $SORT_KEY in
+			name) flags=-k1,1 ;;
+			size) flags=-k1,1nr ;;
+			age) flags=-k1,1n ;;
+		esac
+		((SORT_REV)) && { if [[ $flags == *r ]]; then flags=${flags%r}; else flags+=r; fi; }
+		mapfile -t VIEW < <(for i in "${VIEW[@]}"; do
+			case $SORT_KEY in
+				name) key=${I_NAME[i],,} ;;
+				size) key=${I_SIZE[i]} ;;
+				age) key=${I_EPOCH[i]} ;;
+			esac
+			printf '%s\t%s\n' "$key" "$i"
+		done | LC_ALL=C sort -s -t$'\t' "$flags" | cut -f2)
+	elif ((SORT_REV)) && ((${#VIEW[@]} > 1)); then
+		local -a rev=()
+		for ((i = ${#VIEW[@]} - 1; i >= 0; i--)); do rev+=("${VIEW[i]}"); done
+		VIEW=("${rev[@]}")
+	fi
+	clamp
+	DIRTY=1
+}
+
+clamp() {
+	local n=${#VIEW[@]} h=$((ROWS - 7))
+	((h < 1)) && h=1
+	((CUR[TAB] >= n)) && CUR[TAB]=$((n - 1))
+	((CUR[TAB] < 0)) && CUR[TAB]=0
+	((CUR[TAB] < TOP[TAB])) && TOP[TAB]=${CUR[TAB]}
+	((CUR[TAB] >= TOP[TAB] + h)) && TOP[TAB]=$((CUR[TAB] - h + 1))
+	((TOP[TAB] > n - h)) && TOP[TAB]=$((n - h))
+	((TOP[TAB] < 0)) && TOP[TAB]=0
+	return 0
+}
+
+refresh() {
+	local i
+	local -A was=()
+	for i in "${!I_KIND[@]}"; do
+		[[ ${I_SEL[i]} == 1 ]] && was["${I_KIND[i]}:${I_ID[i]}"]=1
+	done
+	message "Scanning Docker resources$G_ELL"
+	OPT_CONTAINERS=1 OPT_STOP=1 OPT_IMAGES=1 OPT_TAGGED=1 OPT_VOLUMES=1 OPT_ALL_VOLUMES=1
+	OPT_NETWORKS=1 OPT_CACHE=1 OPT_PIN=1 OPT_KEEP_CREATED=0
+	collect_all
+	for i in "${!I_KIND[@]}"; do
+		if [[ -z ${I_KEEP[i]} && -n ${was["${I_KIND[i]}:${I_ID[i]}"]:-} ]]; then I_SEL[i]=1; else I_SEL[i]=0; fi
+	done
+	recount
+	build_view
+}
+
+# ------------------------------------------------------------------- draw ---
+draw() {
+	local t kind label line len=0 i n r row idx text sgr mark note id size age
+	local wn wi wnote h host mode=""
+	BUF=""
+	DIRTY=0
+	if ((ROWS < 12 || COLS < 64)); then
+		BUF=$'\e[2J\e[H'"Terminal too small (${COLS}x${ROWS}) - need at least 64x12."
+		flush
+		return 0
+	fi
+	host=${DOCKER_HOST:-${DOCKER_CONTEXT:-local daemon}}
+	((OPT_DRY_RUN)) && mode="  [DRY-RUN MODE]"
+	fit " docker-clean $DC_VERSION $G_SEP docker $SERVER_VERSION $G_SEP $host$mode" "$COLS"
+	put 1 "$S_REV$S_BLD$REPLY"
+
+	line=""
+	for t in 0 1 2 3 4; do
+		kind=${KINDS[t]}
+		if ((COLS >= 104)); then
+			label=" $((t + 1)) ${KIND_TITLE[$kind]} ${TAB_SEL[t]}/${TAB_ELIG[t]} "
+		else
+			label=" $((t + 1)) ${KIND_TITLE[$kind]:0:5} ${TAB_SEL[t]}/${TAB_ELIG[t]} "
+		fi
+		((len + ${#label} + 1 > COLS)) && break
+		len=$((len + ${#label} + 1))
+		if ((t == TAB)); then line+="$S_REV$S_BLD$label$S_RST"; else line+="$label"; fi
+		line+="$S_DIM$G_SEP$S_RST"
+	done
+	put 2 "$line"
+
+	wn=$(((COLS - 34) * 38 / 100)) wi=$(((COLS - 34) * 30 / 100))
+	wnote=$((COLS - 34 - wn - wi))
+	text="    "
+	fit "ID" 12; text+="$REPLY "
+	fit "NAME" "$wn"; text+="$REPLY "
+	fit "DETAILS" "$wi"; text+="$REPLY "
+	rfit "SIZE" 9; text+="$REPLY "
+	rfit "AGE" 4; text+="$REPLY "
+	fit "STATUS" "$wnote"; text+=$REPLY
+	put 3 "$S_UL$S_BLD$text"
+
+	h=$((ROWS - 7)) n=${#VIEW[@]}
+	clamp
+	for ((r = 0; r < h; r++)); do
+		row=$((TOP[TAB] + r))
+		if ((row >= n)); then
+			if ((r == 0)); then
+				if [[ -n $FILTER ]]; then
+					put 4 "$S_DIM   No ${KIND_TITLE[${KINDS[TAB]}],,} match the filter \"$FILTER\"."
+				else
+					put 4 "$S_DIM   Nothing to clean here."
+				fi
+			else
+				put $((r + 4)) ""
+			fi
+			continue
+		fi
+		idx=${VIEW[row]}
+		sgr="" note=""
+		if [[ -n ${I_KEEP[idx]} ]]; then
+			mark=" - " sgr=$S_DIM note="kept: ${I_KEEP[idx]}"
+		elif [[ ${I_SEL[idx]} == 1 ]]; then
+			mark="[x]" sgr=$S_GRN$S_BLD note="will ${I_ACT[idx]}"
+		else
+			mark="[ ]"
+			[[ ${I_ACT[idx]} == stop* ]] && sgr=$S_YEL note="running"
+		fi
+		short_id "${I_ID[idx]}"; id=$REPLY
+		hsize "${I_SIZE[idx]}"; size=$REPLY
+		hage "${I_EPOCH[idx]}"; age=$REPLY
+		text="$mark "
+		fit "$id" 12; text+="$REPLY "
+		fit "${I_NAME[idx]}" "$wn"; text+="$REPLY "
+		fit "${I_INFO[idx]}" "$wi"; text+="$REPLY "
+		rfit "$size" 9; text+="$REPLY "
+		rfit "$age" 4; text+="$REPLY "
+		fit "$note" "$wnote"; text+=$REPLY
+		((row == CUR[TAB])) && sgr+=$S_REV
+		put $((r + 4)) "$sgr$text"
+	done
+
+	if [[ -n $STATUS ]]; then
+		sgr=$S_YEL
+		[[ $STATUS_LVL == ERROR ]] && sgr=$S_RED$S_BLD
+		[[ $STATUS_LVL == OK ]] && sgr=$S_GRN
+		fit " $STATUS" "$COLS"
+		put $((ROWS - 3)) "$sgr$REPLY"
+	else
+		hline "$COLS"
+		put $((ROWS - 3)) "$S_DIM$REPLY"
+	fi
+
+	hsize "$SEL_BYTES"
+	text=" Selected: $SEL_COUNT resource(s), images $REPLY"
+	((n > 0)) && text+="  $G_SEP  row $((CUR[TAB] + 1))/$n"
+	text+="  $G_SEP  sort: $SORT_KEY"
+	((SORT_REV)) && text+=" (reversed)"
+	[[ -n $FILTER ]] && text+="  $G_SEP  filter: \"$FILTER\""
+	((SHOW_KEPT)) || text+="  $G_SEP  protected hidden"
+	fit "$text" "$COLS"
+	put $((ROWS - 2)) "$S_BLD$REPLY"
+	fit " $G_UP$G_DN move  Space select  a all  n none  i invert  A/N all tabs  Enter details  / filter  s sort" "$COLS"
+	put $((ROWS - 1)) "$S_CYN$REPLY"
+	fit " Tab/1-5 tab  p protected  o options  r refresh  c CLEAN selection  ? help  q quit" "$COLS"
+	put "$ROWS" "$S_CYN$REPLY"
+	flush
+}
+
+# pager TITLE line...   scrollable read-only view
+pager() {
+	local title=$1 top=0 h r n
+	shift
+	local -a L=("$@")
+	n=${#L[@]}
+	while :; do
+		h=$((ROWS - 2))
+		((h < 1)) && h=1
+		((top > n - h)) && top=$((n - h))
+		((top < 0)) && top=0
+		BUF=""
+		fit " $title" "$COLS"
+		put 1 "$S_REV$S_BLD$REPLY"
+		for ((r = 0; r < h; r++)); do
+			fit " ${L[top + r]-}" "$COLS"
+			put $((r + 2)) "$REPLY"
+		done
+		fit " $G_UP$G_DN PgUp PgDn Home End scroll   q / Esc / Enter close      lines $((top + 1))-$((top + h < n ? top + h : n)) of $n" "$COLS"
+		put "$ROWS" "$S_CYN$REPLY"
+		flush
+		read_key 1
+		((INTERRUPTED)) && return 0
+		case $KEY in
+			TIMEOUT) get_size ;;
+			UP | k) top=$((top - 1)) ;;
+			DOWN | j) top=$((top + 1)) ;;
+			PGUP) top=$((top - h)) ;;
+			PGDN | SPACE) top=$((top + h)) ;;
+			HOME | g) top=0 ;;
+			END | G) top=$n ;;
+			q | Q | ESC | ENTER | EOF) break ;;
+		esac
+	done
+	DIRTY=1
+}
+
+# prompt_input LABEL INITIAL -> REPLY ; returns 1 when cancelled
+prompt_input() {
+	local label=$1 val=${2-} rc=0
+	printf '\e[?25h'
+	while :; do
+		fit " $label: $val" "$COLS"
+		BUF=$'\e['"$((ROWS - 3))"$';1H'"$S_BLD$REPLY"$'\e[0m\e['"$((ROWS - 3));$((${#label} + ${#val} + 4))H"
+		flush
+		read_key 60
+		if ((INTERRUPTED)); then rc=1; break; fi
+		case $KEY in
+			ENTER) break ;;
+			ESC | EOF)
+				rc=1
+				break
+				;;
+			BACKSPACE) val=${val%?} ;;
+			SPACE) val+=' ' ;;
+			?) val+=$KEY ;;
+		esac
+	done
+	printf '\e[?25l'
+	REPLY=$val
+	DIRTY=1
+	return $rc
+}
+
+show_help() {
+	pager "Help — key bindings" \
+		"" \
+		"NAVIGATION" \
+		"  Up/Down, k/j         move the cursor" \
+		"  PgUp/PgDn, Home/End  jump" \
+		"  Tab, Shift-Tab, Left/Right, 1-5   switch between resource tabs" \
+		"" \
+		"SELECTION" \
+		"  Space                select / unselect the resource under the cursor" \
+		"  a / n / i            select all / none / invert in the current tab" \
+		"  A / N                select all / none across every tab" \
+		"  Rows marked ' - ' are protected and cannot be selected; the STATUS" \
+		"  column says why (in use, keep label, exclude pattern, too recent...)." \
+		"" \
+		"VIEW" \
+		"  Enter, d             full details of the resource (docker inspect digest)" \
+		"  /                    filter rows by text (Esc clears)" \
+		"  s / S                cycle sort key (default, name, size, age) / reverse" \
+		"  p                    show or hide protected resources" \
+		"  r                    rescan the daemon" \
+		"" \
+		"ACTIONS" \
+		"  c, x                 clean the selection (a summary asks for confirmation)" \
+		"  o                    options: dry-run, grace period, retries, age filter..." \
+		"  l                    session log" \
+		"  q                    quit" \
+		"" \
+		"SAFETY RULES" \
+		"  * Images and networks referenced by ANY container are protected: remove" \
+		"    the container first, the list is rescanned after every run." \
+		"  * Running containers are stopped (grace period in Options), then removed." \
+		"  * Resources labelled '$KEEP_LABEL' are never offered for removal." \
+		"  * Named volumes hold data: they are listed, never preselected." \
+		"  * In dry-run mode nothing is changed; the run only reports what it would do."
+}
+
+show_details() {
+	local idx=${VIEW[CUR[TAB]]-} kind id fmt out
+	[[ -n $idx ]] || return 0
+	kind=${I_KIND[idx]} id=${I_ID[idx]}
+	local -a L=()
+	hsize "${I_SIZE[idx]}"
+	L+=("Kind:      $kind" "Action:    ${I_ACT[idx]}" "Size:      $REPLY")
+	if [[ -n ${I_KEEP[idx]} ]]; then L+=("Protected: ${I_KEEP[idx]}"); else L+=("Protected: no"); fi
+	L+=("")
+	case $kind in
+		container)
+			fmt='ID:        {{.Id}}
+Name:      {{.Name}}
+Image:     {{.Config.Image}}
+Image ID:  {{.Image}}
+State:     {{.State.Status}} (exit code {{.State.ExitCode}}{{if .State.OOMKilled}}, OOM-killed{{end}})
+Created:   {{.Created}}
+Started:   {{.State.StartedAt}}
+Finished:  {{.State.FinishedAt}}
+Command:   {{.Path}}{{range .Args}} {{.}}{{end}}
+Restart:   {{.HostConfig.RestartPolicy.Name}}
+Networks:  {{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}
+Ports:     {{range $p,$b := .NetworkSettings.Ports}}{{$p}}{{range $b}}->{{.HostIp}}:{{.HostPort}}{{end}} {{end}}
+Mounts:{{range .Mounts}}
+  {{.Type}}  {{if .Name}}{{.Name}}{{else}}{{.Source}}{{end}} -> {{.Destination}}{{if not .RW}} (ro){{end}}{{end}}
+Labels:{{range $k,$v := .Config.Labels}}
+  {{$k}}={{$v}}{{end}}'
+			;;
+		image)
+			fmt='ID:        {{.Id}}
+Tags:{{range .RepoTags}}
+  {{.}}{{end}}
+Digests:{{range .RepoDigests}}
+  {{.}}{{end}}
+Size:      {{.Size}} bytes
+Created:   {{.Created}}
+Platform:  {{.Os}}/{{.Architecture}}
+Layers:    {{len .RootFS.Layers}}{{with .Config}}
+Entrypoint:{{range .Entrypoint}} {{.}}{{end}}
+Cmd:       {{range .Cmd}}{{.}} {{end}}
+WorkDir:   {{.WorkingDir}}
+User:      {{.User}}
+Labels:{{range $k,$v := .Labels}}
+  {{$k}}={{$v}}{{end}}{{end}}'
+			;;
+		volume)
+			fmt='Name:       {{.Name}}
+Driver:     {{.Driver}}
+Scope:      {{.Scope}}
+Mountpoint: {{.Mountpoint}}
+Created:    {{.CreatedAt}}
+Options:{{range $k,$v := .Options}}
+  {{$k}}={{$v}}{{end}}
+Labels:{{range $k,$v := .Labels}}
+  {{$k}}={{$v}}{{end}}'
+			;;
+		network)
+			fmt='ID:         {{.Id}}
+Name:       {{.Name}}
+Driver:     {{.Driver}}
+Scope:      {{.Scope}}
+Created:    {{.Created}}
+Internal:   {{.Internal}}
+Attachable: {{.Attachable}}
+IPv6:       {{.EnableIPv6}}
+Subnets:{{range .IPAM.Config}}
+  {{.Subnet}} gateway {{.Gateway}}{{end}}
+Containers:{{range $k,$v := .Containers}}
+  {{$v.Name}} {{$v.IPv4Address}}{{end}}
+Options:{{range $k,$v := .Options}}
+  {{$k}}={{$v}}{{end}}
+Labels:{{range $k,$v := .Labels}}
+  {{$k}}={{$v}}{{end}}'
+			;;
+		cache)
+			message "Measuring disk usage$G_ELL"
+			out=$(dk system df 2>&1)
+			mapfile -t -O "${#L[@]}" L <<<"$out"
+			L+=("" "Pruning removes dangling build cache (all of it when enabled in Options).")
+			pager "Details — build cache" "${L[@]}"
+			return 0
+			;;
+	esac
+	if out=$(dk "$kind" inspect --format "$fmt" "$id" 2>&1); then
+		mapfile -t -O "${#L[@]}" L <<<"$out"
+	else
+		L+=("docker $kind inspect failed:" "  ${out##*$'\n'}")
+	fi
+	pager "Details — $kind ${I_NAME[idx]}" "${L[@]}"
+}
+
+show_options() {
+	local cur=0 n=10 r v changed=0 before
+	local -a label val
+	before="$OPT_ALL_CACHE|$OPT_UNTIL|${OPT_EXCLUDE[*]}|${OPT_LABELS[*]}"
+	while :; do
+		label=(
+			"Dry-run mode (simulate, change nothing)"
+			"Remove anonymous volumes together with their container"
+			"Prune ALL build cache, not only dangling"
+			"Show protected resources in the lists"
+			"Container stop grace period (seconds)"
+			"Retries on transient daemon errors"
+			"Time limit per docker call (seconds, 0 = none)"
+			"Minimum age filter (e.g. 36h, 7d — empty = none)"
+			"Protect names matching regex (empty = none)"
+			"Only resources with label KEY[=VALUE] (empty = all)"
+		)
+		val=("$OPT_DRY_RUN" "$T_RM_ANON" "$OPT_ALL_CACHE" "$SHOW_KEPT" "$OPT_STOP_TIMEOUT" "$OPT_RETRIES"
+			"$OPT_TIMEOUT" "$OPT_UNTIL_RAW" "${OPT_EXCLUDE[*]}" "${OPT_LABELS[*]}")
+		BUF=""
+		fit " Options" "$COLS"
+		put 1 "$S_REV$S_BLD$REPLY"
+		put 2 ""
+		for ((r = 0; r < n; r++)); do
+			if ((r < 4)); then
+				if [[ ${val[r]} == 1 ]]; then v="[x]"; else v="[ ]"; fi
+				fit "  $v ${label[r]}" "$COLS"
+			else
+				fit "      ${label[r]}: ${val[r]:-<none>}" "$COLS"
+			fi
+			if ((r == cur)); then put $((r + 3)) "$S_REV$REPLY"; else put $((r + 3)) "$REPLY"; fi
+		done
+		for ((r = n + 3; r < ROWS - 1; r++)); do put "$r" ""; done
+		fit " $G_UP$G_DN move   Space/Enter toggle or edit   Left/Right adjust numbers   q / Esc back" "$COLS"
+		put "$ROWS" "$S_CYN$REPLY"
+		flush
+		read_key 1
+		((INTERRUPTED)) && break
+		case $KEY in
+			TIMEOUT) get_size ;;
+			UP | k) cur=$(((cur + n - 1) % n)) ;;
+			DOWN | j) cur=$(((cur + 1) % n)) ;;
+			q | Q | ESC | EOF) break ;;
+			LEFT | RIGHT | h | l | - | +)
+				v=1
+				[[ $KEY == LEFT || $KEY == h || $KEY == - ]] && v=-1
+				case $cur in
+					4) OPT_STOP_TIMEOUT=$((OPT_STOP_TIMEOUT + v)); ((OPT_STOP_TIMEOUT < 0)) && OPT_STOP_TIMEOUT=0 ;;
+					5) OPT_RETRIES=$((OPT_RETRIES + v)); ((OPT_RETRIES < 0)) && OPT_RETRIES=0 ;;
+					6) OPT_TIMEOUT=$((OPT_TIMEOUT + v * 30)); ((OPT_TIMEOUT < 0)) && OPT_TIMEOUT=0 ;;
+				esac
+				;;
+			SPACE | ENTER)
+				case $cur in
+					0) OPT_DRY_RUN=$((1 - OPT_DRY_RUN)) ;;
+					1) T_RM_ANON=$((1 - T_RM_ANON)) ;;
+					2) OPT_ALL_CACHE=$((1 - OPT_ALL_CACHE)) ;;
+					3) SHOW_KEPT=$((1 - SHOW_KEPT)) ;;
+					4 | 5 | 6)
+						if prompt_input "${label[cur]}" "${val[cur]}" && is_uint "$REPLY"; then
+							v=$((10#$REPLY))
+							case $cur in 4) OPT_STOP_TIMEOUT=$v ;; 5) OPT_RETRIES=$v ;; 6) OPT_TIMEOUT=$v ;; esac
+						fi
+						;;
+					7)
+						if prompt_input "Minimum age" "$OPT_UNTIL_RAW"; then
+							v=$REPLY
+							if [[ -z $v ]]; then
+								OPT_UNTIL=0 OPT_UNTIL_RAW=""
+							elif parse_duration "$v"; then
+								OPT_UNTIL=$REPLY OPT_UNTIL_RAW=$v
+							fi
+						fi
+						;;
+					8)
+						if prompt_input "Protect regex" "${OPT_EXCLUDE[*]}"; then
+							v=$REPLY
+							[[ "" =~ $v ]]
+							if (($? != 2)); then
+								OPT_EXCLUDE=()
+								[[ -n $v ]] && OPT_EXCLUDE=("$v")
+							fi
+						fi
+						;;
+					9)
+						if prompt_input "Label filter" "${OPT_LABELS[*]}"; then
+							OPT_LABELS=()
+							[[ -n $REPLY ]] && OPT_LABELS=("$REPLY")
+						fi
+						;;
+				esac
+				;;
+		esac
+	done
+	[[ $before != "$OPT_ALL_CACHE|$OPT_UNTIL|${OPT_EXCLUDE[*]}|${OPT_LABELS[*]}" ]] && changed=1
+	if ((changed)); then refresh; else build_view; fi
+	DIRTY=1
+}
+
+# -------------------------------------------------------------------- run ---
+RUN_LOG_START=0
+
+draw_progress() { # engine PROGRESS_HOOK: index phase
+	local i=$1 phase=$2 w filled bar="" rest="" r n h start k
+	BUF=""
+	fit " Cleaning$G_ELL   (press q to stop after the current operation)" "$COLS"
+	put 1 "$S_REV$S_BLD$REPLY"
+	put 2 ""
+	w=$((COLS - 20))
+	((w < 10)) && w=10
+	filled=0
+	((EXEC_TOTAL > 0)) && filled=$((EXEC_DONE * w / EXEC_TOTAL))
+	printf -v bar '%*s' "$filled" ''
+	printf -v rest '%*s' $((w - filled)) ''
+	put 3 "  $S_GRN${bar// /$G_BAR}$S_RST$S_DIM${rest// /$G_BAR0}$S_RST  $EXEC_DONE/$EXEC_TOTAL"
+	item_label "$i"
+	if [[ $phase == start ]]; then fit "  ${I_ACT[i]}: $REPLY" "$COLS"; else fit "" "$COLS"; fi
+	put 4 "$S_BLD$REPLY"
+	put 5 ""
+	n=${#TUI_LOG[@]} h=$((ROWS - 6))
+	start=$((n - h))
+	((start < RUN_LOG_START)) && start=$RUN_LOG_START
+	for ((r = 0; r < h; r++)); do
+		if ((start + r < n)); then
+			fit "  ${TUI_LOG[start + r]}" "$COLS"
+			case ${TUI_LOG[start + r]} in
+				ERROR*) put $((r + 6)) "$S_RED$REPLY" ;;
+				WARN*) put $((r + 6)) "$S_YEL$REPLY" ;;
+				*) put $((r + 6)) "$REPLY" ;;
+			esac
+		else
+			put $((r + 6)) ""
+		fi
+	done
+	flush
+	if IFS= read -rsn1 -t 0.001 k && [[ $k == q || $k == Q ]]; then
+		INTERRUPTED=1
+		TUI_LOG+=("WARN stop requested — finishing the current operation")
+	fi
+}
+
+run_clean() {
+	local i n_run=0 n_named=0 n_tagged=0 row=0 t line
+	local -a box=()
+	recount
+	if ((SEL_COUNT == 0)); then
+		STATUS="Nothing selected — use Space or 'a' to pick resources first." STATUS_LVL=WARN DIRTY=1
+		return 0
+	fi
+	for i in "${!I_KIND[@]}"; do
+		[[ ${I_SEL[i]} == 1 && -z ${I_KEEP[i]} ]] || continue
+		[[ ${I_ACT[i]} == stop* ]] && n_run=$((n_run + 1))
+		[[ ${I_KIND[i]} == volume && ${I_INFO[i]} == named* ]] && n_named=$((n_named + 1))
+		[[ ${I_KIND[i]} == image && -n ${I_EXTRA[i]} ]] && n_tagged=$((n_tagged + 1))
+	done
+	if ((OPT_DRY_RUN)); then box+=("DRY-RUN: nothing will actually be removed." ""); fi
+	for t in 0 1 2 3 4; do
+		printf -v line '%-12s %4d' "${KIND_TITLE[${KINDS[t]}]}" "${TAB_SEL[t]}"
+		box+=("$line")
+	done
+	hsize "$SEL_BYTES"
+	box+=("" "Images to reclaim: about $REPLY")
+	((n_run)) && box+=("! $n_run RUNNING container(s) will be stopped (${OPT_STOP_TIMEOUT}s grace) and removed")
+	((n_named)) && box+=("! $n_named NAMED volume(s) — their data will be lost")
+	((n_tagged)) && box+=("! $n_tagged tagged image(s) will have to be pulled or rebuilt")
+	box+=("" "This cannot be undone.")
+
+	BUF=$'\e[2J'
+	fit " Confirm cleanup" "$COLS"
+	put 1 "$S_REV$S_BLD$REPLY"
+	row=3
+	for line in "${box[@]}"; do
+		fit "   $line" "$COLS"
+		if [[ $line == '!'* ]]; then put "$row" "$S_YEL$S_BLD$REPLY"; else put "$row" "$REPLY"; fi
+		row=$((row + 1))
+		((row >= ROWS - 2)) && break
+	done
+	fit " Press y to proceed, any other key to go back" "$COLS"
+	put "$ROWS" "$S_CYN$S_BLD$REPLY"
+	flush
+	read_key 300
+	DIRTY=1
+	[[ $KEY == y || $KEY == Y ]] || {
+		STATUS="Cancelled — nothing was changed." STATUS_LVL=WARN
+		return 0
+	}
+
+	((OPT_DRY_RUN)) || acquire_lock
+	RUN_LOG_START=${#TUI_LOG[@]}
+	OPT_VOLUMES=$T_RM_ANON
+	PROGRESS_HOOK=draw_progress
+	execute_all
+	PROGRESS_HOOK=""
+	OPT_VOLUMES=1
+	release_lock
+	count_results
+	local stopped=$INTERRUPTED
+	INTERRUPTED=0
+
+	local -a L=()
+	hsize "$BYTES_OK"
+	if ((OPT_DRY_RUN)); then
+		L+=("DRY-RUN: $N_PLANNED resource(s) would be removed. Nothing was changed." "")
+		STATUS="Dry-run finished: $N_PLANNED resource(s) would be removed." STATUS_LVL=OK
+	else
+		L+=("Removed: $N_OK    Failed: $N_FAILED    Skipped: $N_SKIPPED    Reclaimed: about $REPLY" "")
+		STATUS="Done: $N_OK removed, $N_FAILED failed, $N_SKIPPED skipped, about $REPLY reclaimed."
+		if ((N_FAILED)); then STATUS_LVL=ERROR; else STATUS_LVL=OK; fi
+	fi
+	((stopped)) && L+=("Run stopped on request." "")
+	L+=("${TUI_LOG[@]:RUN_LOG_START}")
+	pager "Result" "${L[@]}"
+	local keep_status=$STATUS keep_lvl=$STATUS_LVL
+	if ((OPT_DRY_RUN)); then
+		for i in "${!I_RESULT[@]}"; do I_RESULT[i]=""; done
+	else
+		refresh
+	fi
+	STATUS=$keep_status STATUS_LVL=$keep_lvl DIRTY=1
+}
+
+# ------------------------------------------------------------------- main ---
+select_tab() { # all|none|invert [global]
+	local i kind=${KINDS[TAB]}
+	for i in "${!I_KIND[@]}"; do
+		[[ -z ${I_KEEP[i]} ]] || continue
+		[[ ${2-} == global || ${I_KIND[i]} == "$kind" ]] || continue
+		case $1 in
+			all) I_SEL[i]=1 ;;
+			none) I_SEL[i]=0 ;;
+			invert) I_SEL[i]=$((1 - I_SEL[i])) ;;
+		esac
+	done
+	recount
+	DIRTY=1
+}
+
+tui_main() {
+	local idx h i
+	parse_args "$@"
+	((OPT_JSON || OPT_YES || OPT_INTERACTIVE)) && die $E_USAGE "--json, --yes and --interactive belong to docker-clean-ng"
+	LOG_SINK=tui_log
+	trap on_exit EXIT
+	trap 'INTERRUPTED=1' INT TERM HUP
+	trap 'DIRTY=1' WINCH
+	LOG_SINK="" preflight
+	tui_begin
+	refresh
+	STATUS="" STATUS_LVL=""
+	if ((COLLECT_ERRORS)); then STATUS="Scan incomplete: $LAST_ERROR" STATUS_LVL=ERROR; fi
+
+	while :; do
+		get_size
+		((DIRTY)) && draw
+		read_key 1
+		((INTERRUPTED)) && break
+		[[ $KEY == TIMEOUT ]] && continue
+		STATUS="" DIRTY=1
+		h=$((ROWS - 7))
+		((h < 1)) && h=1
+		case $KEY in
+			q | Q | EOF) break ;;
+			UP | k) CUR[TAB]=$((CUR[TAB] - 1)) ;;
+			DOWN | j) CUR[TAB]=$((CUR[TAB] + 1)) ;;
+			PGUP) CUR[TAB]=$((CUR[TAB] - h)) ;;
+			PGDN) CUR[TAB]=$((CUR[TAB] + h)) ;;
+			HOME | g) CUR[TAB]=0 ;;
+			END | G) CUR[TAB]=${#VIEW[@]} ;;
+			TAB | RIGHT) TAB=$(((TAB + 1) % 5)); build_view ;;
+			BTAB | LEFT) TAB=$(((TAB + 4) % 5)); build_view ;;
+			[1-5]) TAB=$((KEY - 1)); build_view ;;
+			SPACE)
+				idx=${VIEW[CUR[TAB]]-}
+				if [[ -n $idx ]]; then
+					if [[ -n ${I_KEEP[idx]} ]]; then
+						STATUS="Protected: ${I_KEEP[idx]}" STATUS_LVL=WARN
+					else
+						I_SEL[idx]=$((1 - I_SEL[idx]))
+						recount
+					fi
+					CUR[TAB]=$((CUR[TAB] + 1))
+				fi
+				;;
+			a) select_tab all ;;
+			n) select_tab none ;;
+			i) select_tab invert ;;
+			A) select_tab all global ;;
+			N) select_tab none global ;;
+			ENTER | d) show_details ;;
+			/)
+				if prompt_input "Filter (text, empty = none)" "$FILTER"; then FILTER=$REPLY; fi
+				build_view
+				;;
+			ESC) FILTER=""; build_view ;;
+			s)
+				for i in "${!SORT_KEYS[@]}"; do
+					if [[ ${SORT_KEYS[i]} == "$SORT_KEY" ]]; then
+						SORT_KEY=${SORT_KEYS[(i + 1) % ${#SORT_KEYS[@]}]}
+						break
+					fi
+				done
+				build_view
+				;;
+			S) SORT_REV=$((1 - SORT_REV)); build_view ;;
+			p) SHOW_KEPT=$((1 - SHOW_KEPT)); build_view ;;
+			o) show_options ;;
+			r) refresh; STATUS="Rescanned." STATUS_LVL=OK ;;
+			l)
+				if ((${#TUI_LOG[@]})); then pager "Session log" "${TUI_LOG[@]}"; else STATUS="The session log is empty." STATUS_LVL=OK; fi
+				;;
+			c | x | C | X) run_clean ;;
+			'?' | h) show_help ;;
+		esac
+		clamp
+	done
+	exit $E_OK
+}
+
+tui_main "$@"

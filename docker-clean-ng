@@ -1,0 +1,1035 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034  # some globals are consumed by docker-clean-tui
+# =============================================================================
+# docker-clean-ng — hardened Docker housekeeping (bash edition)
+#
+# A defensive rewrite of docker-clean:
+#   * inventory first, act second: the plan shown is exactly what is executed
+#   * nothing is removed without --yes, an interactive confirmation or --dry-run
+#   * resources still referenced by a surviving container are never touched
+#   * opt-out label (docker-clean.keep), regex excludes, label and age filters
+#   * per-call timeouts, bounded retries, idempotent removals, single-instance lock
+#   * machine-readable output (--json), log file, meaningful exit codes
+#
+# The file doubles as a library: `source docker-clean-ng` exposes the engine
+# (collect_all / execute_all) without running main — docker-clean-tui uses it.
+#
+# Exit codes: 0 ok · 1 some removals failed · 2 usage · 3 docker unavailable
+#             4 another instance is running · 5 aborted by user · 130 interrupted
+#
+# MIT License — based on docker-clean © 2016 ZZROT LLC.
+# =============================================================================
+
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+	echo "docker-clean-ng: bash >= 4.4 is required (found $BASH_VERSION)" >&2
+	exit 2
+fi
+
+# errexit is deliberately not used: every docker call is checked explicitly so
+# that one failing removal never aborts the whole run half-way.
+set -uo pipefail
+
+readonly DC_VERSION="3.0.0"
+readonly KEEP_LABEL="docker-clean.keep"
+readonly US=$'\x1f' # field separator: non-whitespace, so empty fields survive `read`
+readonly E_OK=0 E_PARTIAL=1 E_USAGE=2 E_DOCKER=3 E_LOCKED=4 E_ABORT=5 E_INT=130
+readonly -a KINDS=(container image volume network cache)
+readonly -A KIND_TITLE=(["container"]="Containers" ["image"]="Images" ["volume"]="Volumes" ["network"]="Networks" ["cache"]="Build cache")
+
+# ---------------------------------------------------------------- options ---
+OPT_CONTAINERS=0 OPT_IMAGES=0 OPT_VOLUMES=0 OPT_NETWORKS=0 OPT_CACHE=0
+OPT_STOP=0 OPT_TAGGED=0 OPT_KEEP_CREATED=0 OPT_ALL_VOLUMES=0 OPT_ALL_CACHE=0
+OPT_DRY_RUN=0 OPT_YES=0 OPT_INTERACTIVE=0 OPT_JSON=0 OPT_VERBOSE=0 OPT_QUIET=0
+OPT_NO_COLOR=0 OPT_NO_LOCK=0
+OPT_PIN=0 # library mode: consider every container as surviving (TUI)
+OPT_UNTIL=0 OPT_UNTIL_RAW=""
+OPT_LOG_FILE=""
+OPT_TIMEOUT=${DOCKER_CLEAN_TIMEOUT:-120}
+OPT_STOP_TIMEOUT=${DOCKER_CLEAN_STOP_TIMEOUT:-10}
+OPT_RETRIES=${DOCKER_CLEAN_RETRIES:-2}
+declare -a OPT_EXCLUDE=() OPT_LABELS=() LABEL_ARGS=()
+
+# ------------------------------------------------------------------ state ---
+declare -a I_KIND=() I_ID=() I_NAME=() I_INFO=() I_SIZE=() I_EPOCH=() I_KEEP=()
+declare -a I_ACT=() I_EXTRA=() I_SEL=() I_RESULT=() I_ERR=()
+declare -A USED_IMAGES=() USED_NETS=()
+NOW=0 SELF_ID="" SERVER_VERSION="" TIMEOUT_BIN="" ERR_TMP=""
+LAST_ERR="" LAST_OUT="" INTERRUPTED=0 COLLECT_ERRORS=0 DATE_OK=1
+EXEC_TOTAL=0 EXEC_DONE=0 LOCK_FD="" LOCK_FILE="" LOCK_OWNED=0
+LOG_SINK="" PROGRESS_HOOK=""
+C_RED="" C_YEL="" C_GRN="" C_DIM="" C_BLD="" C_RST=""
+
+# ---------------------------------------------------------------- logging ---
+setup_colors() {
+	if [[ -t 2 && -z ${NO_COLOR:-} && $OPT_NO_COLOR -eq 0 && ${TERM:-dumb} != dumb ]]; then
+		C_RED=$'\e[31m' C_YEL=$'\e[33m' C_GRN=$'\e[32m' C_DIM=$'\e[2m' C_BLD=$'\e[1m' C_RST=$'\e[0m'
+	else
+		C_RED="" C_YEL="" C_GRN="" C_DIM="" C_BLD="" C_RST=""
+	fi
+}
+
+# log LEVEL message...   (DEBUG|INFO|WARN|ERROR) — stderr, optional file, optional sink
+log() {
+	local lvl=$1 ts color=""
+	shift
+	if [[ -n $OPT_LOG_FILE ]]; then
+		printf -v ts '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+		printf '%s [%-5s] [%d] %s\n' "$ts" "$lvl" "$$" "$*" >>"$OPT_LOG_FILE" 2>/dev/null
+	fi
+	if [[ -n $LOG_SINK ]]; then
+		"$LOG_SINK" "$lvl" "$*"
+		return 0
+	fi
+	case $lvl in
+		DEBUG) ((OPT_VERBOSE)) || return 0; color=$C_DIM ;;
+		INFO) ((OPT_QUIET)) && return 0 ;;
+		WARN) color=$C_YEL ;;
+		ERROR) color=$C_RED ;;
+	esac
+	printf '%s%-5s%s %s\n' "$color" "$lvl" "$C_RST" "$*" >&2
+}
+
+die() {
+	local code=$1
+	shift
+	log ERROR "$*"
+	exit "$code"
+}
+
+# ---------------------------------------------------------------- helpers ---
+is_uint() { [[ $1 =~ ^[0-9]+$ ]]; }
+
+# parse_duration "1d12h" -> REPLY=seconds ; returns 1 when malformed
+parse_duration() {
+	local s=$1 total=0 n u
+	[[ $s =~ ^([0-9]+[smhdw]?)+$ ]] || return 1
+	while [[ $s =~ ^([0-9]+)([smhdw]?)(.*)$ ]]; do
+		n=$((10#${BASH_REMATCH[1]})) u=${BASH_REMATCH[2]} s=${BASH_REMATCH[3]}
+		case $u in
+			'' | s) ;;
+			m) n=$((n * 60)) ;;
+			h) n=$((n * 3600)) ;;
+			d) n=$((n * 86400)) ;;
+			w) n=$((n * 604800)) ;;
+		esac
+		total=$((total + n))
+	done
+	REPLY=$total
+}
+
+# hsize BYTES -> REPLY (decimal units, like docker)
+hsize() {
+	local b=${1:-0} i=0 v
+	local -a u=(B kB MB GB TB)
+	if ! is_uint "$b" || ((b <= 0)); then
+		REPLY="-"
+		return 0
+	fi
+	v=$((b * 10))
+	while ((v >= 10000 && i < 4)); do
+		v=$((v / 1000)) i=$((i + 1))
+	done
+	if ((i == 0)); then REPLY="${b}B"; else REPLY="$((v / 10)).$((v % 10))${u[i]}"; fi
+}
+
+# hage EPOCH -> REPLY (compact age)
+hage() {
+	local e=${1:-0} s
+	if ((e <= 0)); then
+		REPLY="-"
+		return 0
+	fi
+	s=$((NOW - e))
+	((s < 0)) && s=0
+	if ((s < 3600)); then
+		REPLY="$((s / 60))m"
+	elif ((s < 172800)); then
+		REPLY="$((s / 3600))h"
+	elif ((s < 7776000)); then
+		REPLY="$((s / 86400))d"
+	elif ((s < 63072000)); then
+		REPLY="$((s / 604800))w"
+	else
+		REPLY="$((s / 31536000))y"
+	fi
+}
+
+# parse_size "1.2GB" -> REPLY=bytes (0 when unparseable)
+parse_size() {
+	REPLY=$(awk -v s="$1" 'BEGIN {
+		if (match(s, /^[0-9.]+/) == 0) { print 0; exit }
+		n = substr(s, 1, RLENGTH) + 0; u = toupper(substr(s, RLENGTH + 1)); gsub(/ /, "", u)
+		m = 1
+		if (u ~ /^K/) m = 1e3; else if (u ~ /^M/) m = 1e6; else if (u ~ /^G/) m = 1e9; else if (u ~ /^T/) m = 1e12
+		if (u ~ /IB$/) m = (m == 1e3 ? 1024 : m == 1e6 ? 1048576 : m == 1e9 ? 1073741824 : 1099511627776)
+		printf "%.0f\n", n * m }' 2>/dev/null)
+	is_uint "${REPLY:-}" || REPLY=0
+}
+
+short_id() {
+	local id=${1#sha256:}
+	REPLY=${id:0:12}
+}
+
+json_escape() {
+	local s=$1
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	s=${s//$'\n'/\\n}
+	s=${s//$'\t'/\\t}
+	s=${s//$'\r'/\\r}
+	REPLY=${s//[[:cntrl:]]/}
+}
+
+# to_epochs OUTVAR date...   one batched `date` call; 0 = unknown
+to_epochs() {
+	local -n _te_out=$1
+	shift
+	_te_out=()
+	(($#)) || return 0
+	local -a clean=() res=()
+	local d
+	for d; do
+		if [[ ! $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[T\ ][0-9:.]+(Z|[+-][0-9:]+)?$ || $d == 0* ]]; then
+			d="1970-01-01T00:00:00Z"
+		fi
+		clean+=("$d")
+	done
+	mapfile -t res < <(printf '%s\n' "${clean[@]}" | date -u -f - +%s 2>/dev/null)
+	if ((${#res[@]} == ${#clean[@]})); then
+		_te_out=("${res[@]}")
+	else
+		DATE_OK=0 # no GNU date: ages unknown
+		for d in "${clean[@]}"; do _te_out+=(0); done
+	fi
+}
+
+# ----------------------------------------------------------------- docker ---
+dk() {
+	if [[ -n $TIMEOUT_BIN ]] && ((OPT_TIMEOUT > 0)); then
+		"$TIMEOUT_BIN" -k 10 "$OPT_TIMEOUT" docker "$@"
+	else
+		docker "$@"
+	fi
+}
+
+# dk_lines OUTVAR docker-args...   non-empty stdout lines; returns 1 on failure
+dk_lines() {
+	local -n _dl_out=$1
+	shift
+	local out
+	_dl_out=()
+	if ! out=$(dk "$@" 2>"$ERR_TMP"); then
+		log ERROR "docker $1 $2 failed: $(tail -n1 "$ERR_TMP" 2>/dev/null)"
+		return 1
+	fi
+	[[ -z $out ]] || mapfile -t _dl_out <<<"$out"
+}
+
+# inspect_batched KIND FORMAT id...   tolerant of objects vanishing meanwhile
+inspect_batched() {
+	local kind=$1 fmt=$2 n
+	shift 2
+	: >"$ERR_TMP"
+	while (($#)); do
+		n=$(($# < 200 ? $# : 200))
+		dk "$kind" inspect --format "$fmt" "${@:1:n}" 2>>"$ERR_TMP" || true
+		shift "$n"
+	done
+}
+
+# inspect_rows OUTVAR KIND FORMAT id...   fails when nothing at all could be read
+inspect_rows() {
+	local -n _ir_out=$1
+	shift
+	mapfile -t _ir_out < <(inspect_batched "$@")
+	if ((${#_ir_out[@]} == 0)) && [[ -s $ERR_TMP ]]; then
+		log ERROR "docker $1 inspect failed: $(tail -n1 "$ERR_TMP")"
+		return 1
+	fi
+	return 0
+}
+
+# run_docker args...   mutating call: bounded retries on transient errors,
+# "already gone" counts as success. Sets LAST_OUT / LAST_ERR.
+run_docker() {
+	local attempt=0 out rc
+	while :; do
+		out=$(dk "$@" 2>&1)
+		rc=$?
+		if ((rc == 0)); then
+			LAST_OUT=$out LAST_ERR=""
+			return 0
+		fi
+		LAST_ERR=${out##*$'\n'}
+		((rc == 124 || rc == 137)) && LAST_ERR="timed out after ${OPT_TIMEOUT}s"
+		case $out in
+			*"No such"* | *"no such"* | *"not found"*)
+				LAST_OUT="" LAST_ERR=""
+				log DEBUG "docker $*: already gone"
+				return 0
+				;;
+		esac
+		case "$rc:$out" in
+			124:* | 137:* | *"is already in progress"* | *"connection re"* | *"i/o timeout"* | *"unexpected EOF"* | *"Cannot connect"*)
+				if ((attempt < OPT_RETRIES && !INTERRUPTED)); then
+					attempt=$((attempt + 1))
+					log WARN "docker $1 $2: $LAST_ERR — retry $attempt/$OPT_RETRIES"
+					sleep "$attempt"
+					continue
+				fi
+				;;
+		esac
+		return 1
+	done
+}
+
+preflight() {
+	command -v docker >/dev/null 2>&1 || die $E_DOCKER "docker CLI not found in PATH"
+	TIMEOUT_BIN=$(command -v timeout 2>/dev/null || true)
+	[[ -n $TIMEOUT_BIN ]] || log WARN "'timeout' not found: docker calls will run without a time limit"
+	ERR_TMP=$(mktemp "${TMPDIR:-/tmp}/docker-clean.XXXXXX") || die $E_USAGE "cannot create a temporary file"
+	if ! SERVER_VERSION=$(dk version --format '{{.Server.Version}}' 2>"$ERR_TMP") || [[ -z $SERVER_VERSION ]]; then
+		die $E_DOCKER "cannot reach the Docker daemon: $(tail -n1 "$ERR_TMP")"
+	fi
+	if [[ -n $OPT_LOG_FILE ]] && ! : >>"$OPT_LOG_FILE"; then
+		local f=$OPT_LOG_FILE
+		OPT_LOG_FILE=""
+		die $E_USAGE "log file is not writable: $f"
+	fi
+	# Are we running inside a container managed by this very daemon?
+	local m=""
+	[[ -r /proc/self/mountinfo ]] && m=$(grep -oE '/docker/containers/[0-9a-f]{64}' /proc/self/mountinfo 2>/dev/null | head -n1)
+	SELF_ID=${m##*/}
+	[[ -z $SELF_ID && -f /.dockerenv && ${HOSTNAME:-} =~ ^[0-9a-f]{12}$ ]] && SELF_ID=$HOSTNAME
+	return 0
+}
+
+acquire_lock() {
+	((OPT_NO_LOCK)) && return 0
+	local key dir
+	key=$(printf '%s' "${DOCKER_HOST:-}|${DOCKER_CONTEXT:-}" | cksum | cut -d' ' -f1)
+	if [[ -w /run/lock ]]; then
+		dir=/run/lock
+	elif [[ -n ${XDG_RUNTIME_DIR:-} && -w ${XDG_RUNTIME_DIR} ]]; then
+		dir=$XDG_RUNTIME_DIR
+	else
+		dir=${TMPDIR:-/tmp}
+	fi
+	LOCK_FILE="$dir/docker-clean-$UID-$key.lock"
+	if command -v flock >/dev/null 2>&1; then
+		if ! exec {LOCK_FD}>>"$LOCK_FILE"; then
+			log WARN "cannot open lock file $LOCK_FILE — continuing without lock"
+			LOCK_FD=""
+			return 0
+		fi
+		flock -n "$LOCK_FD" || die $E_LOCKED "another docker-clean is already running against this daemon ($LOCK_FILE)"
+	else
+		local pid=""
+		if ! (set -o noclobber && echo $$ >"$LOCK_FILE") 2>/dev/null; then
+			pid=$(<"$LOCK_FILE") 2>/dev/null
+			if is_uint "${pid:-x}" && kill -0 "$pid" 2>/dev/null; then
+				die $E_LOCKED "another docker-clean (pid $pid) is already running ($LOCK_FILE)"
+			fi
+			echo $$ >"$LOCK_FILE" # stale lock
+		fi
+		LOCK_OWNED=1
+	fi
+}
+
+release_lock() {
+	if [[ -n $LOCK_FD ]]; then
+		exec {LOCK_FD}>&- 2>/dev/null
+		LOCK_FD=""
+	fi
+	if ((LOCK_OWNED)); then
+		rm -f -- "$LOCK_FILE"
+		LOCK_OWNED=0
+	fi
+}
+
+cleanup() {
+	release_lock
+	[[ -n $ERR_TMP ]] && rm -f -- "$ERR_TMP"
+	return 0
+}
+
+# -------------------------------------------------------------- inventory ---
+add_item() { # kind id name info size epoch keep action extra
+	I_KIND+=("$1") I_ID+=("$2") I_NAME+=("$3") I_INFO+=("$4") I_SIZE+=("${5:-0}")
+	I_EPOCH+=("${6:-0}") I_KEEP+=("$7") I_ACT+=("$8") I_EXTRA+=("${9:-}")
+	I_RESULT+=("") I_ERR+=("")
+	if [[ -z $7 ]]; then I_SEL+=(1); else I_SEL+=(0); fi
+}
+
+# policy_keep NAME EPOCH KEEP_LABEL_FLAG -> REPLY = reason to keep ("" = removable)
+policy_keep() {
+	local re
+	REPLY=""
+	if [[ -n $3 ]]; then
+		REPLY="label $KEEP_LABEL"
+		return 0
+	fi
+	for re in "${OPT_EXCLUDE[@]}"; do
+		if [[ $1 =~ $re ]]; then
+			REPLY="excluded by --exclude $re"
+			return 0
+		fi
+	done
+	if ((OPT_UNTIL > 0)); then
+		if (($2 <= 0)); then
+			REPLY="age unknown (--until)"
+		elif ((NOW - $2 < OPT_UNTIL)); then
+			REPLY="newer than $OPT_UNTIL_RAW"
+		fi
+	fi
+	return 0
+}
+
+# Go-template fragment printing "1" when the keep label is set (and not "false").
+keep_tmpl() {
+	# shellcheck disable=SC2016
+	printf '{{range $k,$v := %s}}{{if eq $k "%s"}}{{if ne $v "false"}}1{{end}}{{end}}{{end}}' "$1" "$KEEP_LABEL"
+}
+
+collect_containers() {
+	local -a ids=() rows=() dates=() epochs=() lab=() nets=()
+	local -A labelled=()
+	local fmt row n id name status created image imgid keepl netstr act keep x epoch
+	dk_lines ids container ls -aq --no-trunc || return 1
+	((${#ids[@]})) || return 0
+	if ((${#LABEL_ARGS[@]})); then
+		dk_lines lab container ls -aq --no-trunc "${LABEL_ARGS[@]}" || return 1
+		for x in "${lab[@]}"; do labelled[$x]=1; done
+	fi
+	fmt="{{.Id}}${US}{{.Name}}${US}{{.State.Status}}${US}{{.Created}}${US}{{.Config.Image}}${US}{{.Image}}${US}$(keep_tmpl .Config.Labels)${US}{{range \$k,\$v := .NetworkSettings.Networks}}{{\$k}},{{\$v.NetworkID}},{{end}}"
+	inspect_rows rows container "$fmt" "${ids[@]}" || return 1
+	for row in "${rows[@]}"; do
+		IFS=$US read -r _ _ _ created _ <<<"$row"
+		dates+=("$created")
+	done
+	to_epochs epochs "${dates[@]}"
+	for n in "${!rows[@]}"; do
+		IFS=$US read -r id name status created image imgid keepl netstr <<<"${rows[n]}"
+		[[ -n $id ]] || continue
+		name=${name#/} epoch=${epochs[n]:-0} act="" keep=""
+		case $status in
+			running | paused | restarting)
+				((OPT_STOP)) && act=stop
+				((OPT_STOP && OPT_CONTAINERS)) && act="stop+rm"
+				;;
+			created) ((OPT_CONTAINERS && !OPT_KEEP_CREATED)) && act="rm" ;;
+			exited | dead) ((OPT_CONTAINERS)) && act="rm" ;;
+		esac
+		if [[ -n $act ]] && ((${#LABEL_ARGS[@]})) && [[ -z ${labelled[$id]:-} ]]; then act=""; fi
+		if [[ -n $act ]]; then
+			if [[ -n $SELF_ID && $id == "$SELF_ID"* ]]; then
+				keep="container running docker-clean"
+			else
+				policy_keep "$name" "$epoch" "$keepl"
+				keep=$REPLY
+			fi
+			add_item container "$id" "$name" "$status · $image" 0 "$epoch" "$keep" "$act" ""
+		fi
+		# Whatever survives this run pins its image and its networks.
+		if [[ -z $act || -n $keep || $act == stop ]] || ((OPT_PIN)); then
+			USED_IMAGES[$imgid]=1
+			IFS=, read -ra nets <<<"$netstr"
+			for x in "${nets[@]}"; do [[ -n $x ]] && USED_NETS[$x]=1; done
+		fi
+	done
+	return 0
+}
+
+collect_images() {
+	local -a raw=() ids=() rows=() dates=() epochs=() filter=() tagarr=()
+	local -A seen=()
+	local fmt row n id tags size created keepl name info keep x
+	((OPT_TAGGED)) || filter=(--filter dangling=true)
+	dk_lines raw image ls -q --no-trunc "${filter[@]}" "${LABEL_ARGS[@]}" || return 1
+	for x in "${raw[@]}"; do
+		[[ -z ${seen[$x]:-} ]] && ids+=("$x")
+		seen[$x]=1
+	done
+	((${#ids[@]})) || return 0
+	fmt="{{.Id}}${US}{{range .RepoTags}}{{.}},{{end}}${US}{{.Size}}${US}{{.Created}}${US}{{with .Config}}$(keep_tmpl .Labels){{end}}"
+	inspect_rows rows image "$fmt" "${ids[@]}" || return 1
+	for row in "${rows[@]}"; do
+		IFS=$US read -r _ _ _ created _ <<<"$row"
+		dates+=("$created")
+	done
+	to_epochs epochs "${dates[@]}"
+	for n in "${!rows[@]}"; do
+		IFS=$US read -r id tags size created keepl <<<"${rows[n]}"
+		[[ -n $id ]] || continue
+		is_uint "$size" || size=0
+		tags=${tags%,}
+		if [[ -z $tags ]]; then
+			name="<none>" info="untagged"
+		else
+			IFS=, read -ra tagarr <<<"$tags"
+			name=${tagarr[0]} info="tagged"
+			((${#tagarr[@]} > 1)) && info="tagged (${#tagarr[@]} tags)"
+		fi
+		if [[ -n ${USED_IMAGES[$id]:-} ]]; then
+			keep="in use by a container"
+		else
+			policy_keep "${tags:-$id}" "${epochs[n]:-0}" "$keepl"
+			keep=$REPLY
+		fi
+		add_item image "$id" "$name" "$info" "$size" "${epochs[n]:-0}" "$keep" rm "$tags"
+	done
+	return 0
+}
+
+collect_volumes() {
+	local -a names=() rows=() dates=() epochs=()
+	local fmt row n name driver created keepl anon info keep
+	dk_lines names volume ls -q --filter dangling=true "${LABEL_ARGS[@]}" || return 1
+	((${#names[@]})) || return 0
+	fmt="{{.Name}}${US}{{.Driver}}${US}{{.CreatedAt}}${US}$(keep_tmpl .Labels)${US}{{range \$k,\$v := .Labels}}{{if eq \$k \"com.docker.volume.anonymous\"}}1{{end}}{{end}}"
+	inspect_rows rows volume "$fmt" "${names[@]}" || return 1
+	for row in "${rows[@]}"; do
+		IFS=$US read -r _ _ created _ <<<"$row"
+		dates+=("$created")
+	done
+	to_epochs epochs "${dates[@]}"
+	for n in "${!rows[@]}"; do
+		IFS=$US read -r name driver created keepl anon <<<"${rows[n]}"
+		[[ -n $name ]] || continue
+		[[ $name =~ ^[0-9a-f]{64}$ ]] && anon=1
+		if [[ -n $anon ]]; then info="anonymous · $driver"; else info="named · $driver"; fi
+		if [[ -z $anon ]] && ((!OPT_ALL_VOLUMES)); then
+			keep="named volume (needs --all-volumes)"
+		else
+			policy_keep "$name" "${epochs[n]:-0}" "$keepl"
+			keep=$REPLY
+		fi
+		add_item volume "$name" "$name" "$info" 0 "${epochs[n]:-0}" "$keep" rm ""
+	done
+	return 0
+}
+
+collect_networks() {
+	local -a ids=() rows=() dates=() epochs=()
+	local fmt row n id name driver created attached scope ingress keepl keep
+	dk_lines ids network ls -q --no-trunc --filter type=custom "${LABEL_ARGS[@]}" || return 1
+	((${#ids[@]})) || return 0
+	fmt="{{.Id}}${US}{{.Name}}${US}{{.Driver}}${US}{{.Created}}${US}{{len .Containers}}${US}{{.Scope}}${US}{{.Ingress}}${US}$(keep_tmpl .Labels)"
+	inspect_rows rows network "$fmt" "${ids[@]}" || return 1
+	for row in "${rows[@]}"; do
+		IFS=$US read -r _ _ _ created _ <<<"$row"
+		dates+=("$created")
+	done
+	to_epochs epochs "${dates[@]}"
+	for n in "${!rows[@]}"; do
+		IFS=$US read -r id name driver created attached scope ingress keepl <<<"${rows[n]}"
+		[[ -n $id ]] || continue
+		is_uint "$attached" || attached=0
+		if ((attached > 0)); then
+			keep="$attached container(s) attached"
+		elif [[ -n ${USED_NETS[$id]:-} || -n ${USED_NETS[$name]:-} ]]; then
+			keep="referenced by a container"
+		elif [[ $scope == swarm || $ingress == true || $name == docker_gwbridge ]]; then
+			keep="swarm-managed network"
+		else
+			policy_keep "$name" "${epochs[n]:-0}" "$keepl"
+			keep=$REPLY
+		fi
+		add_item network "$id" "$name" "$driver · $scope" 0 "${epochs[n]:-0}" "$keep" rm ""
+	done
+	return 0
+}
+
+collect_cache() {
+	local info="dangling build cache"
+	((OPT_ALL_CACHE)) && info="all build cache"
+	if ((${#LABEL_ARGS[@]})); then
+		log WARN "build cache cannot be filtered by label — skipped"
+		return 0
+	fi
+	add_item cache build-cache "build cache" "$info" 0 0 "" prune ""
+}
+
+# collect_all — rebuild the whole inventory according to OPT_*
+collect_all() {
+	I_KIND=() I_ID=() I_NAME=() I_INFO=() I_SIZE=() I_EPOCH=() I_KEEP=()
+	I_ACT=() I_EXTRA=() I_SEL=() I_RESULT=() I_ERR=()
+	USED_IMAGES=() USED_NETS=()
+	COLLECT_ERRORS=0
+	printf -v NOW '%(%s)T' -1
+	LABEL_ARGS=()
+	local l
+	for l in "${OPT_LABELS[@]}"; do LABEL_ARGS+=(--filter "label=$l"); done
+	# Containers are always scanned: they decide which images/networks are in use.
+	if ! collect_containers; then
+		COLLECT_ERRORS=$((COLLECT_ERRORS + 1))
+		if ((OPT_IMAGES || OPT_NETWORKS)); then
+			log ERROR "container scan failed: images and networks are skipped for safety"
+			OPT_IMAGES=0 OPT_NETWORKS=0
+		fi
+	fi
+	if ((OPT_IMAGES)); then collect_images || COLLECT_ERRORS=$((COLLECT_ERRORS + 1)); fi
+	if ((OPT_VOLUMES)); then collect_volumes || COLLECT_ERRORS=$((COLLECT_ERRORS + 1)); fi
+	if ((OPT_NETWORKS)); then collect_networks || COLLECT_ERRORS=$((COLLECT_ERRORS + 1)); fi
+	if ((OPT_CACHE)); then collect_cache; fi
+	if ((OPT_UNTIL > 0 && !DATE_OK)); then
+		log WARN "--until needs GNU date to compute ages: every dated resource is kept"
+	fi
+	return 0
+}
+
+# -------------------------------------------------------------- execution ---
+item_label() {
+	short_id "${I_ID[$1]}"
+	REPLY="${I_KIND[$1]} ${I_NAME[$1]} ($REPLY)"
+}
+
+rm_image() {
+	local id=$1 tags=$2 t rc=0
+	local -a arr=()
+	if [[ -n $tags ]]; then
+		IFS=, read -ra arr <<<"$tags"
+		for t in "${arr[@]}"; do run_docker image rm "$t" || rc=1; done
+		return $rc
+	fi
+	run_docker image rm "$id" && return 0
+	# Untagged image pulled by digest from several repositories: nothing uses it.
+	if [[ $LAST_ERR == *"must be forced"* && $LAST_ERR == *"multiple repositories"* ]]; then
+		run_docker image rm -f "$id"
+		return $?
+	fi
+	return 1
+}
+
+execute_item() {
+	local i=$1 kind=${I_KIND[$1]} id=${I_ID[$1]} act=${I_ACT[$1]} rc=0 verb=removed
+	local -a extra=()
+	LAST_ERR="" LAST_OUT=""
+	if ((OPT_DRY_RUN)); then
+		I_RESULT[i]=planned
+		item_label "$i"
+		log INFO "dry-run: would $act $REPLY"
+		return 0
+	fi
+	case $kind in
+		container)
+			if [[ $act == stop* ]]; then
+				run_docker container stop -t "$OPT_STOP_TIMEOUT" "$id" || rc=1
+				verb=stopped
+			fi
+			if ((rc == 0)) && [[ $act == *rm ]]; then
+				((OPT_VOLUMES)) && extra=(-v) # also drops its anonymous volumes
+				run_docker container rm "${extra[@]}" "$id" || rc=1
+				verb=removed
+			fi
+			;;
+		image) rm_image "$id" "${I_EXTRA[i]}" || rc=1 ;;
+		volume) run_docker volume rm "$id" || rc=1 ;;
+		network) run_docker network rm "$id" || rc=1 ;;
+		cache)
+			extra=(-f)
+			((OPT_ALL_CACHE)) && extra+=(-a)
+			((OPT_UNTIL > 0)) && extra+=(--filter "until=${OPT_UNTIL}s")
+			if run_docker builder prune "${extra[@]}"; then
+				local line
+				line=$(grep -iE '^Total' <<<"$LAST_OUT" | tail -n1)
+				parse_size "${line##*[[:space:]]}"
+				I_SIZE[i]=$REPLY
+				verb=pruned
+			else
+				rc=1
+			fi
+			;;
+	esac
+	item_label "$i"
+	if ((rc == 0)); then
+		I_RESULT[i]=ok I_ERR[i]=""
+		log INFO "$verb $REPLY"
+	else
+		I_RESULT[i]=failed I_ERR[i]=$LAST_ERR
+		log ERROR "failed: $REPLY — $LAST_ERR"
+	fi
+	return $rc
+}
+
+# execute_all — act on every selected item, in dependency order
+# (containers → images → volumes → networks → cache, i.e. collection order).
+execute_all() {
+	local i
+	local -a todo=()
+	for i in "${!I_KIND[@]}"; do
+		[[ ${I_SEL[i]} == 1 && -z ${I_KEEP[i]} ]] && todo+=("$i")
+	done
+	EXEC_TOTAL=${#todo[@]} EXEC_DONE=0
+	for i in "${todo[@]}"; do
+		if ((INTERRUPTED)); then
+			I_RESULT[i]=skipped
+			continue
+		fi
+		[[ -n $PROGRESS_HOOK ]] && "$PROGRESS_HOOK" "$i" start
+		execute_item "$i"
+		EXEC_DONE=$((EXEC_DONE + 1))
+		[[ -n $PROGRESS_HOOK ]] && "$PROGRESS_HOOK" "$i" "done"
+	done
+	# Second chance: parent images blocked by children removed later in the pass.
+	for i in "${todo[@]}"; do
+		((INTERRUPTED)) && break
+		if [[ ${I_KIND[i]} == image && ${I_RESULT[i]} == failed && ${I_ERR[i]} == *"dependent child"* ]]; then
+			execute_item "$i"
+			[[ -n $PROGRESS_HOOK ]] && "$PROGRESS_HOOK" "$i" "done"
+		fi
+	done
+	return 0
+}
+
+# count_results -> N_OK N_FAILED N_SKIPPED N_PLANNED N_KEPT N_SELECTED BYTES_OK BYTES_SEL
+count_results() {
+	local i
+	N_OK=0 N_FAILED=0 N_SKIPPED=0 N_PLANNED=0 N_KEPT=0 N_SELECTED=0 BYTES_OK=0 BYTES_SEL=0
+	for i in "${!I_KIND[@]}"; do
+		if [[ -n ${I_KEEP[i]} ]]; then
+			N_KEPT=$((N_KEPT + 1))
+			continue
+		fi
+		[[ ${I_SEL[i]} == 1 ]] || continue
+		N_SELECTED=$((N_SELECTED + 1)) BYTES_SEL=$((BYTES_SEL + I_SIZE[i]))
+		case ${I_RESULT[i]} in
+			ok) N_OK=$((N_OK + 1)) BYTES_OK=$((BYTES_OK + I_SIZE[i])) ;;
+			failed) N_FAILED=$((N_FAILED + 1)) ;;
+			skipped) N_SKIPPED=$((N_SKIPPED + 1)) ;;
+			planned) N_PLANNED=$((N_PLANNED + 1)) ;;
+		esac
+	done
+}
+
+# ----------------------------------------------------------------- output ---
+print_table() { # $1 = plan | result
+	local mode=$1 kind i tag size age id n_sel n_keep note
+	local -a lines
+	for kind in "${KINDS[@]}"; do
+		lines=() n_sel=0 n_keep=0
+		for i in "${!I_KIND[@]}"; do
+			[[ ${I_KIND[i]} == "$kind" ]] || continue
+			note=""
+			if [[ -n ${I_KEEP[i]} ]]; then
+				n_keep=$((n_keep + 1))
+				((OPT_VERBOSE)) || continue
+				tag=keep note=${I_KEEP[i]}
+			elif [[ ${I_SEL[i]} != 1 ]]; then
+				continue
+			else
+				n_sel=$((n_sel + 1))
+				tag=${I_ACT[i]}
+				if [[ $mode == result ]]; then
+					case ${I_RESULT[i]} in
+						ok) tag="done" ;;
+						failed) tag=FAILED note=${I_ERR[i]} ;;
+						skipped) tag=skipped ;;
+					esac
+				fi
+			fi
+			short_id "${I_ID[i]}"
+			id=$REPLY
+			hsize "${I_SIZE[i]}"
+			size=$REPLY
+			hage "${I_EPOCH[i]}"
+			age=$REPLY
+			printf -v REPLY '  %-8s %-12s  %-34.34s %-30.30s %9s %5s  %s' \
+				"$tag" "$id" "${I_NAME[i]}" "${I_INFO[i]}" "$size" "$age" "$note"
+			lines+=("${REPLY%"${REPLY##*[![:space:]]}"}")
+		done
+		((n_sel + n_keep)) || continue
+		printf '%s%s%s — %d selected, %d kept\n' "$C_BLD" "${KIND_TITLE[$kind]^^}" "$C_RST" "$n_sel" "$n_keep"
+		((${#lines[@]})) && printf '%s\n' "${lines[@]}"
+	done
+}
+
+print_json() {
+	local i first=1 result host
+	count_results
+	json_escape "${DOCKER_HOST:-${DOCKER_CONTEXT:-default}}"
+	host=$REPLY
+	printf '{"tool":"docker-clean-ng","version":"%s","host":"%s","docker":"%s","dry_run":%s,"items":[' \
+		"$DC_VERSION" "$host" "$SERVER_VERSION" "$( ((OPT_DRY_RUN)) && echo true || echo false)"
+	for i in "${!I_KIND[@]}"; do
+		if [[ -n ${I_KEEP[i]} ]]; then
+			result=kept
+		elif [[ ${I_SEL[i]} != 1 ]]; then
+			result=unselected
+		else
+			result=${I_RESULT[i]:-planned}
+			[[ $result == ok ]] && result=removed
+		fi
+		((first)) || printf ','
+		first=0
+		printf '{"kind":"%s",' "${I_KIND[i]}"
+		json_escape "${I_ID[i]}"
+		printf '"id":"%s",' "$REPLY"
+		json_escape "${I_NAME[i]}"
+		printf '"name":"%s",' "$REPLY"
+		json_escape "${I_INFO[i]}"
+		printf '"info":"%s","action":"%s","size":%d,"created":%d,"result":"%s",' \
+			"$REPLY" "${I_ACT[i]}" "${I_SIZE[i]}" "${I_EPOCH[i]}" "$result"
+		json_escape "${I_KEEP[i]:-${I_ERR[i]}}"
+		printf '"reason":"%s"}' "$REPLY"
+	done
+	printf '],"summary":{"selected":%d,"removed":%d,"failed":%d,"skipped":%d,"kept":%d,"reclaimed_bytes":%d,"duration_s":%d,"interrupted":%s}}\n' \
+		"$N_SELECTED" "$N_OK" "$N_FAILED" "$N_SKIPPED" "$N_KEPT" "$BYTES_OK" "$SECONDS" \
+		"$( ((INTERRUPTED)) && echo true || echo false)"
+}
+
+usage() {
+	cat <<EOF
+docker-clean-ng $DC_VERSION — hardened Docker housekeeping
+
+Usage: docker-clean-ng [COMMAND] [OPTIONS]
+
+Without any selection, removes dangling images, anonymous unused volumes and
+unused custom networks. Nothing is removed before you confirm (or pass --yes).
+
+Commands (compatible with docker-clean):
+  run                    stopped containers + untagged images + volumes + networks
+  stop                   like 'run', and running containers are stopped first
+  images                 like 'run', plus every unused tagged image
+  all                    stop + images
+
+What to clean:
+  -c, --containers       stopped containers (exited, dead, created)
+  -i, --images           dangling (untagged) images
+  -m, --volumes          unused anonymous volumes
+  -N, --networks         unused custom networks            (alias: -net)
+  -b, --build-cache      dangling build cache
+  -s, --stop             stop running containers (removed too with -c)
+  -t, --tagged           with images: every image not used by a container
+  -d, --keep-created     never remove containers in state 'created'  (alias: --created)
+      --all-volumes      with volumes: unused NAMED volumes too (data loss risk)
+      --all-cache        with build cache: all of it, not only dangling
+
+Filters and protection:
+      --until DURATION   only resources older than DURATION (90m, 36h, 7d, 2w, 1d12h)
+      --label KEY[=VAL]  only resources carrying this label (repeatable, AND)
+      --exclude REGEX    never touch resources whose name matches (repeatable)
+  Resources labelled '$KEEP_LABEL' (any value but "false") are always kept.
+  Images and networks referenced by a surviving container are always kept.
+
+Execution:
+  -n, --dry-run          show the plan, change nothing
+  -y, --yes              do not ask for confirmation (required without a TTY)
+  -I, --interactive      confirm each resource individually
+  -H, --host HOST        docker daemon to talk to (sets DOCKER_HOST)
+      --context NAME     docker context to use (sets DOCKER_CONTEXT)
+      --timeout SEC      time limit per docker call, 0 = none (default $OPT_TIMEOUT)
+      --stop-timeout SEC grace period before a container is killed (default $OPT_STOP_TIMEOUT)
+      --retries N        retries on transient daemon errors (default $OPT_RETRIES)
+      --no-lock          allow concurrent runs against the same daemon
+
+Output:
+  -l, --verbose          also list kept resources and why     (alias: --log)
+  -q, --quiet            errors and warnings only
+      --json             JSON report on stdout (logs stay on stderr)
+      --log-file FILE    append a timestamped log to FILE
+      --no-color         disable colours (NO_COLOR is honoured too)
+  -v, --version          print version
+  -h, --help             this help
+
+Exit codes: 0 ok, 1 partial failure, 2 usage, 3 docker unavailable,
+            4 already running, 5 aborted, 130 interrupted.
+EOF
+}
+
+need_val() { (($# >= 2)) || die $E_USAGE "option $1 requires a value"; }
+
+parse_args() {
+	local c j v
+	local -a ex
+	while (($#)); do
+		case $1 in
+			--*=*)
+				set -- "${1%%=*}" "${1#*=}" "${@:2}"
+				continue
+				;;
+			-net)
+				set -- --networks "${@:2}"
+				continue
+				;;
+			-[!-]?*)
+				c=$1 ex=()
+				for ((j = 1; j < ${#c}; j++)); do ex+=("-${c:j:1}"); done
+				set -- "${ex[@]}" "${@:2}"
+				continue
+				;;
+		esac
+		case $1 in
+			run) OPT_CONTAINERS=1 OPT_IMAGES=1 OPT_VOLUMES=1 OPT_NETWORKS=1 ;;
+			stop) OPT_STOP=1 OPT_CONTAINERS=1 OPT_IMAGES=1 OPT_VOLUMES=1 OPT_NETWORKS=1 ;;
+			images) OPT_TAGGED=1 OPT_CONTAINERS=1 OPT_IMAGES=1 OPT_VOLUMES=1 OPT_NETWORKS=1 ;;
+			all | -a | --all) OPT_STOP=1 OPT_TAGGED=1 OPT_CONTAINERS=1 OPT_IMAGES=1 OPT_VOLUMES=1 OPT_NETWORKS=1 ;;
+			-c | --containers) OPT_CONTAINERS=1 ;;
+			-i | --images) OPT_IMAGES=1 ;;
+			-m | --volumes) OPT_VOLUMES=1 ;;
+			-N | --networks) OPT_NETWORKS=1 ;;
+			-b | --build-cache) OPT_CACHE=1 ;;
+			-s | --stop) OPT_STOP=1 ;;
+			-t | --tagged) OPT_TAGGED=1 OPT_IMAGES=1 ;;
+			-d | --keep-created | --created) OPT_KEEP_CREATED=1 ;;
+			--all-volumes) OPT_ALL_VOLUMES=1 OPT_VOLUMES=1 ;;
+			--all-cache) OPT_ALL_CACHE=1 OPT_CACHE=1 ;;
+			--until)
+				need_val "$@"
+				parse_duration "$2" || die $E_USAGE "invalid duration for --until: '$2' (examples: 90m, 36h, 7d)"
+				OPT_UNTIL=$REPLY OPT_UNTIL_RAW=$2
+				shift
+				;;
+			--label)
+				need_val "$@"
+				[[ -n $2 ]] || die $E_USAGE "--label needs KEY or KEY=VALUE"
+				OPT_LABELS+=("$2")
+				shift
+				;;
+			--exclude)
+				need_val "$@"
+				[[ "" =~ $2 ]]
+				(($? == 2)) && die $E_USAGE "invalid regular expression for --exclude: '$2'"
+				OPT_EXCLUDE+=("$2")
+				shift
+				;;
+			-n | --dry-run) OPT_DRY_RUN=1 ;;
+			-y | --yes) OPT_YES=1 ;;
+			-I | --interactive) OPT_INTERACTIVE=1 ;;
+			-H | --host)
+				need_val "$@"
+				export DOCKER_HOST=$2
+				shift
+				;;
+			--context)
+				need_val "$@"
+				export DOCKER_CONTEXT=$2
+				shift
+				;;
+			--timeout | --stop-timeout | --retries)
+				need_val "$@"
+				is_uint "$2" || die $E_USAGE "$1 expects a non-negative integer, got '$2'"
+				v=$((10#$2))
+				case $1 in
+					--timeout) OPT_TIMEOUT=$v ;;
+					--stop-timeout) OPT_STOP_TIMEOUT=$v ;;
+					--retries) OPT_RETRIES=$v ;;
+				esac
+				shift
+				;;
+			--no-lock) OPT_NO_LOCK=1 ;;
+			-l | --verbose | --log) OPT_VERBOSE=1 ;;
+			-q | --quiet) OPT_QUIET=1 ;;
+			--json) OPT_JSON=1 ;;
+			--log-file)
+				need_val "$@"
+				OPT_LOG_FILE=$2
+				shift
+				;;
+			--no-color) OPT_NO_COLOR=1 ;;
+			-v | -V | --version)
+				echo "$DC_VERSION"
+				exit $E_OK
+				;;
+			-h | --help)
+				usage
+				exit $E_OK
+				;;
+			*) die $E_USAGE "unknown argument '$1' (see --help)" ;;
+		esac
+		shift
+	done
+	for v in OPT_TIMEOUT OPT_STOP_TIMEOUT OPT_RETRIES; do
+		is_uint "${!v}" || die $E_USAGE "$v must be a non-negative integer (got '${!v}')"
+	done
+	return 0
+}
+
+confirm_run() {
+	local ans i
+	if ((OPT_INTERACTIVE)); then
+		[[ -t 0 ]] || die $E_USAGE "--interactive needs a terminal"
+		local all=0
+		for i in "${!I_KIND[@]}"; do
+			[[ ${I_SEL[i]} == 1 && -z ${I_KEEP[i]} ]] || continue
+			((all)) && continue
+			item_label "$i"
+			read -r -p "${I_ACT[i]} $REPLY ? [y]es / [n]o / [a]ll remaining / [q]uit: " ans || ans=q
+			case ${ans,,} in
+				y | yes) ;;
+				a | all) all=1 ;;
+				q | quit) return 1 ;;
+				*) I_SEL[i]=0 ;;
+			esac
+		done
+		return 0
+	fi
+	((OPT_YES)) && return 0
+	[[ -t 0 ]] || die $E_USAGE "refusing to remove anything without a terminal: pass --yes (or --dry-run)"
+	read -r -p "Proceed with these $N_SELECTED removal(s)? This cannot be undone. [y/N] " ans || return 1
+	[[ ${ans,,} == y || ${ans,,} == yes ]]
+}
+
+main() {
+	parse_args "$@"
+	setup_colors
+	if ((!(OPT_CONTAINERS || OPT_IMAGES || OPT_VOLUMES || OPT_NETWORKS || OPT_CACHE || OPT_STOP))); then
+		OPT_IMAGES=1 OPT_VOLUMES=1 OPT_NETWORKS=1 # historical default
+	fi
+	((OPT_JSON && OPT_INTERACTIVE)) && die $E_USAGE "--json and --interactive are mutually exclusive"
+	((OPT_JSON && !OPT_YES && !OPT_DRY_RUN)) && die $E_USAGE "--json needs --yes or --dry-run"
+	trap cleanup EXIT
+	trap 'INTERRUPTED=1; log WARN "signal received — stopping after the current operation"' INT TERM HUP
+	preflight
+	log DEBUG "docker $SERVER_VERSION, host ${DOCKER_HOST:-${DOCKER_CONTEXT:-default}}"
+	collect_all
+	count_results
+
+	if ((OPT_DRY_RUN)); then
+		if ((OPT_JSON)); then
+			print_json
+		else
+			print_table plan
+			hsize "$BYTES_SEL"
+			echo "Dry run: $N_SELECTED resource(s) would be removed (images: $REPLY), $N_KEPT kept. Nothing was changed."
+		fi
+		((COLLECT_ERRORS)) && exit $E_PARTIAL
+		exit $E_OK
+	fi
+
+	if ((N_SELECTED == 0)); then
+		if ((OPT_JSON)); then print_json; else
+			((OPT_VERBOSE)) && print_table plan
+			echo "Nothing to clean ($N_KEPT resource(s) kept)."
+		fi
+		((COLLECT_ERRORS)) && exit $E_PARTIAL
+		exit $E_OK
+	fi
+
+	if ((!OPT_JSON && !OPT_QUIET)) || ((!OPT_YES)); then print_table plan >&2; fi
+	if ! confirm_run; then
+		((INTERRUPTED)) && exit $E_INT
+		log WARN "aborted — nothing was changed"
+		exit $E_ABORT
+	fi
+	((INTERRUPTED)) && exit $E_INT
+	acquire_lock
+	execute_all
+	count_results
+
+	if ((OPT_JSON)); then
+		print_json
+	else
+		((OPT_QUIET)) || print_table result
+		hsize "$BYTES_OK"
+		echo "Summary: $N_OK removed, $N_FAILED failed, $N_SKIPPED skipped, $N_KEPT kept — reclaimed ≈ $REPLY in ${SECONDS}s."
+	fi
+	((INTERRUPTED)) && exit $E_INT
+	((N_FAILED || COLLECT_ERRORS)) && exit $E_PARTIAL
+	exit $E_OK
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+	main "$@"
+fi

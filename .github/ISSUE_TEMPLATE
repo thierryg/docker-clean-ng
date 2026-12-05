@@ -1,0 +1,38 @@
+*If you are reporting a bug, answer the questions below. You can skip this template for other kinds of issues.*
+
+#### 1. Which version are you running?
+
+Output of `docker-clean-ng --version` (or `docker_clean_ng.py --version`):
+
+
+#### 2. Which edition and tool?
+
+- [ ] Bash CLI (`docker-clean-ng`)
+- [ ] Bash console (`docker-clean-tui`)
+- [ ] Python CLI (`docker_clean_ng.py`)
+- [ ] Python console (`docker_clean_tui.py`)
+
+#### 3. What exact command did you run?
+
+
+#### 4. What did you expect to happen?
+
+
+#### 5. What happened instead?
+
+Attach the output of the same command run with `--verbose --dry-run`. If you
+can, also attach the `--json` report or the `--log-file` output. Remove any
+sensitive names first.
+
+
+#### 6. Exit code
+
+Output of `echo $?` right after the command:
+
+
+#### 7. Environment
+
+- Docker version (`docker version --format '{{.Server.Version}}'`):
+- OS and version:
+- Bash version (`bash --version`) or Python version (`python3 --version`):
+- Local or remote daemon (`--host` / `--context`):

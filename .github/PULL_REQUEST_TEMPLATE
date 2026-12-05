@@ -1,0 +1,22 @@
+#### What does this change do?
+
+
+#### How was it implemented?
+
+
+#### How was it tested?
+
+- [ ] `--dry-run` on a disposable daemon
+- [ ] Real run on a disposable daemon
+- [ ] Bash and Python editions produce the same plan (`--dry-run --json`)
+
+#### Checklist
+
+- [ ] `shellcheck docker-clean-ng docker-clean-tui` passes with no warnings
+- [ ] `python3 -m py_compile` and the linter pass for the Python files
+- [ ] The change is implemented in both editions (or is edition-specific: explain why)
+- [ ] The protection rules are unchanged, or the change is justified above
+- [ ] `README.md` / `USAGE.md` are updated for user-visible changes
+
+#### Changelog entry
+
